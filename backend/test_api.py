@@ -775,3 +775,69 @@ def test_emergency_help_options_distinct_and_multilingual():
         ).status_code
         == 422
     )
+
+
+def test_cors_allows_deployed_vercel_frontend_and_blocks_unknown_origins():
+    vercel_origin = "https://scam-shield-ai-two-alpha.vercel.app"
+    preview_origin = "https://scam-shield-ai-preview-123.vercel.app"
+    blocked_origin = "https://untrusted-site.example.com"
+
+    # Preflight OPTIONS for JSON /analyze
+    preflight = client.options(
+        "/analyze",
+        headers={
+            "Origin": vercel_origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+    assert preflight.status_code == 200
+    assert preflight.headers.get("access-control-allow-origin") == vercel_origin
+
+    # Actual POST /analyze from deployed Vercel frontend
+    post_res = client.post(
+        "/analyze",
+        headers={"Origin": vercel_origin},
+        json={"message": "Share OTP immediately", "language": "en"},
+    )
+    assert post_res.status_code == 200
+    assert post_res.headers.get("access-control-allow-origin") == vercel_origin
+
+    # Actual POST /extract-text from deployed Vercel frontend (mocked OCR)
+    png_bytes = _make_png_bytes()
+    with (
+        patch("ocr.pytesseract.get_languages", return_value=["eng"]),
+        patch("ocr.pytesseract.image_to_string", return_value="Share OTP immediately"),
+    ):
+        ocr_res = client.post(
+            "/extract-text",
+            headers={"Origin": vercel_origin},
+            files={"file": ("shot.png", png_bytes, "image/png")},
+            data={"language": "en"},
+        )
+    assert ocr_res.status_code == 200
+    assert ocr_res.headers.get("access-control-allow-origin") == vercel_origin
+
+    # Vercel preview origin for this project is allowed
+    preview_preflight = client.options(
+        "/analyze",
+        headers={
+            "Origin": preview_origin,
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert preview_preflight.status_code == 200
+    assert (
+        preview_preflight.headers.get("access-control-allow-origin") == preview_origin
+    )
+
+    # Untrusted origin is rejected
+    blocked_preflight = client.options(
+        "/analyze",
+        headers={
+            "Origin": blocked_origin,
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert blocked_preflight.status_code == 400
+    assert "access-control-allow-origin" not in blocked_preflight.headers

@@ -31,22 +31,34 @@ from safety_guidance import normalize_language
 from url_analyzer import MAX_URL_LENGTH, analyze_url
 
 DEFAULT_ALLOWED_ORIGINS = [
+    "https://scam-shield-ai-two-alpha.vercel.app",
     "http://localhost:5173",
     "http://127.0.0.1:5173",
     "http://localhost:4173",
     "http://127.0.0.1:4173",
 ]
+DEFAULT_ALLOWED_ORIGIN_REGEX = (
+    r"^https://scam-shield-ai(?:-[a-z0-9-]+)?\.vercel\.app$"
+)
 
 
 def get_allowed_origins() -> list[str]:
     raw_origins = os.getenv("ALLOWED_ORIGINS", "").strip()
     if not raw_origins:
-        return DEFAULT_ALLOWED_ORIGINS
-    return [
+        return list(DEFAULT_ALLOWED_ORIGINS)
+    configured = [
         origin.strip().rstrip("/")
         for origin in raw_origins.split(",")
         if origin.strip()
     ]
+    return list(dict.fromkeys([*DEFAULT_ALLOWED_ORIGINS, *configured]))
+
+
+def get_allowed_origin_regex() -> str | None:
+    if "ALLOWED_ORIGIN_REGEX" in os.environ:
+        val = os.getenv("ALLOWED_ORIGIN_REGEX", "").strip()
+        return val or None
+    return DEFAULT_ALLOWED_ORIGIN_REGEX
 
 
 app = FastAPI(
@@ -58,6 +70,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=get_allowed_origins(),
+    allow_origin_regex=get_allowed_origin_regex(),
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],

@@ -20,7 +20,8 @@ import { getTranslations, LANGUAGE_OPTIONS } from "./data/translations";
 import { loadPatternStats, recordPatternStats } from "./utils/patternStats";
 
 const API_BASE_URL =
-  import.meta.env.VITE_API_URL?.replace(/\/+$/, "") || "http://127.0.0.1:8000";
+  import.meta.env.VITE_API_URL?.trim().replace(/\/+$/, "") ||
+  "http://127.0.0.1:8000";
 const ALLOWED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/jpg"];
 const ALLOWED_IMAGE_EXT = /\.(png|jpe?g)$/i;
 
