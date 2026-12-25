@@ -4,6 +4,7 @@ import os
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator
 
 from detector import MAX_MESSAGE_LENGTH, SCAM_PATTERNS, _OTP_CODE_TERMS_RE, analyze_message
@@ -61,12 +62,46 @@ def get_allowed_origin_regex() -> str | None:
     return DEFAULT_ALLOWED_ORIGIN_REGEX
 
 
+class CatchUnhandledExceptionMiddleware:
+    """Catch unhandled route exceptions inside CORSMiddleware so HTTP 500 retains CORS headers."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def send_wrapper(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception:
+            if response_started:
+                raise
+            response = JSONResponse(
+                status_code=500,
+                content={"detail": "Internal server error while processing the request."},
+            )
+            await response(scope, receive, send)
+
+
 app = FastAPI(
     title="Scam Shield AI",
     description="Rule-based Scam Detection Platform",
     version="1.0.0",
 )
 
+# Register inner exception middleware first, then outer CORSMiddleware (add_middleware wraps LIFO)
+# so both normal responses and caught 500 responses pass through CORSMiddleware.
+app.add_middleware(CatchUnhandledExceptionMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=get_allowed_origins(),

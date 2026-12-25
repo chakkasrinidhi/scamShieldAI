@@ -12,6 +12,7 @@ import wave
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import UploadFile
 from fastapi.concurrency import run_in_threadpool
 
@@ -71,6 +72,40 @@ _FORMAT_DEMUX_HINTS: dict[str, tuple[str | None, ...]] = {
 }
 
 ALLOWED_TRANSCRIPTION_LANGUAGES = {"auto", "en", "hi", "te"}
+GROQ_AUDIO_TRANSCRIPTIONS_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+DEFAULT_GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
+GROQ_SUPPORTED_EXTENSIONS = {
+    ".flac",
+    ".mp3",
+    ".mp4",
+    ".mpeg",
+    ".mpg",
+    ".mpga",
+    ".m4a",
+    ".ogg",
+    ".wav",
+    ".webm",
+}
+_SUFFIX_MIME_TYPES: dict[str, str] = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".mpeg": "audio/mpeg",
+    ".mpg": "audio/mpeg",
+    ".mp4": "audio/mp4",
+    ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+    ".webm": "audio/webm",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+}
+_LANGUAGE_NAME_TO_CODE: dict[str, str] = {
+    "english": "en",
+    "en": "en",
+    "hindi": "hi",
+    "hi": "hi",
+    "telugu": "te",
+    "te": "te",
+}
 DEFAULT_WHISPER_BEAM_SIZE = 5
 DEFAULT_TRANSCRIPTION_INITIAL_PROMPT = "Bank account, KYC, OTP, UPI, verification."
 _INITIAL_PROMPT_BY_LANGUAGE: dict[str, str] = {
@@ -284,8 +319,9 @@ def _get_whisper_model() -> Any:
         from faster_whisper import WhisperModel
     except ImportError as err:
         raise AudioServiceError(
-            "Local speech-to-text engine (faster-whisper) is not installed on the server. "
-            "Install 'faster-whisper' in the backend environment to enable audio transcription."
+            "Audio transcription is not configured on the server. "
+            "Set GROQ_API_KEY in server environment variables for cloud Whisper transcription, "
+            "or install 'faster-whisper' for local transcription."
         ) from err
 
     model_size = os.getenv("WHISPER_MODEL_SIZE", "base").strip() or "base"
@@ -531,7 +567,157 @@ def _normalize_audio_to_wav(source_path: str) -> tuple[str, float | None]:
     )
 
 
-def transcribe_audio_path(
+def _normalize_detected_language(raw_language: Any, requested: str) -> str:
+    if isinstance(raw_language, str) and raw_language.strip():
+        cleaned = raw_language.strip().lower()
+        return _LANGUAGE_NAME_TO_CODE.get(cleaned, cleaned)
+    return requested if requested != "auto" else "unknown"
+
+
+def _transcribe_with_groq_sync(
+    audio_path: str,
+    transcription_language: str = "auto",
+) -> dict[str, Any]:
+    """Transcribe audio via Groq Cloud Whisper API using GROQ_API_KEY."""
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key:
+        raise AudioServiceError(
+            "Cloud transcription requires GROQ_API_KEY in server environment variables."
+        )
+
+    model_name = (
+        os.getenv("GROQ_WHISPER_MODEL", DEFAULT_GROQ_WHISPER_MODEL).strip()
+        or DEFAULT_GROQ_WHISPER_MODEL
+    )
+    endpoint = (
+        os.getenv("GROQ_API_URL", GROQ_AUDIO_TRANSCRIPTIONS_URL).strip()
+        or GROQ_AUDIO_TRANSCRIPTIONS_URL
+    )
+    initial_prompt = _INITIAL_PROMPT_BY_LANGUAGE.get(
+        transcription_language,
+        DEFAULT_TRANSCRIPTION_INITIAL_PROMPT,
+    )
+
+    upload_path = audio_path
+    upload_suffix = Path(audio_path).suffix.lower() or ".wav"
+    normalized_wav_path: str | None = None
+    normalized_duration: float | None = None
+
+    try:
+        if upload_suffix not in GROQ_SUPPORTED_EXTENSIONS:
+            try:
+                normalized_wav_path, normalized_duration = _normalize_audio_to_wav(
+                    audio_path
+                )
+                upload_path = normalized_wav_path
+                upload_suffix = ".wav"
+            except AudioServiceError as err:
+                raise AudioValidationError(
+                    "This raw audio codec requires local conversion before cloud transcription. "
+                    "Please upload WAV, MP3, M4A, OGG/Opus, WebM, or MPEG."
+                ) from err
+
+        with open(upload_path, "rb") as audio_handle:
+            upload_bytes = audio_handle.read()
+    finally:
+        if normalized_wav_path:
+            try:
+                os.unlink(normalized_wav_path)
+            except FileNotFoundError:
+                pass
+
+    mime_type = _SUFFIX_MIME_TYPES.get(upload_suffix, "application/octet-stream")
+    form_data: dict[str, str] = {
+        "model": model_name,
+        "response_format": "verbose_json",
+        "temperature": "0",
+        "prompt": initial_prompt,
+    }
+    if transcription_language != "auto":
+        form_data["language"] = transcription_language
+
+    try:
+        response = httpx.post(
+            endpoint,
+            headers={"Authorization": f"Bearer {api_key}"},
+            files={"file": (f"audio{upload_suffix}", upload_bytes, mime_type)},
+            data=form_data,
+            timeout=45.0,
+        )
+    except httpx.TimeoutException as err:
+        raise AudioServiceError(
+            "Cloud audio transcription timed out. Please try a shorter recording or retry."
+        ) from err
+    except httpx.RequestError as err:
+        raise AudioServiceError(
+            "Unable to reach the cloud speech-to-text service. Please try again shortly."
+        ) from err
+
+    payload: dict[str, Any] = {}
+    try:
+        parsed_json = response.json()
+        if isinstance(parsed_json, dict):
+            payload = parsed_json
+    except ValueError:
+        payload = {}
+
+    if response.status_code in {401, 403}:
+        raise AudioServiceError(
+            "Cloud transcription authentication failed. Verify GROQ_API_KEY in server environment variables."
+        )
+    if response.status_code == 413:
+        raise AudioPayloadTooLargeError(
+            "Audio file exceeds the cloud transcription service size limit."
+        )
+    if response.status_code == 429:
+        raise AudioServiceError(
+            "Cloud speech-to-text service is temporarily rate-limited. Please try again shortly."
+        )
+    if response.status_code in {400, 422}:
+        err_obj = payload.get("error")
+        err_msg = (
+            err_obj.get("message")
+            if isinstance(err_obj, dict)
+            else None
+        )
+        raise AudioValidationError(
+            err_msg
+            or "Invalid or unsupported audio recording could not be transcribed."
+        )
+    if response.status_code >= 400:
+        raise AudioServiceError(
+            f"Cloud speech-to-text service returned HTTP {response.status_code}."
+        )
+
+    transcript = str(payload.get("text") or "").strip()
+    detected_language = _normalize_detected_language(
+        payload.get("language"), transcription_language
+    )
+    duration_raw = payload.get("duration")
+    try:
+        duration_seconds = (
+            round(float(duration_raw), 2)
+            if duration_raw is not None
+            else normalized_duration
+        )
+    except (TypeError, ValueError):
+        duration_seconds = normalized_duration
+
+    if duration_seconds is not None and duration_seconds > MAX_AUDIO_DURATION_SECONDS:
+        raise AudioValidationError(
+            f"Audio is too long ({duration_seconds:.1f}s). Maximum allowed duration is {int(MAX_AUDIO_DURATION_SECONDS)} seconds."
+        )
+
+    return {
+        "transcript": transcript,
+        "detected_language": detected_language,
+        "language_probability": None,
+        "duration_seconds": duration_seconds,
+        "engine": f"groq-{model_name}",
+    }
+
+
+def _transcribe_with_local_whisper_sync(
     audio_path: str,
     transcription_language: str = "auto",
 ) -> dict[str, Any]:
@@ -581,9 +767,8 @@ def transcribe_audio_path(
                 pass
 
     transcript = " ".join(transcript_parts).strip()
-    detected_language = (
-        getattr(info, "language", None)
-        or (transcription_language if transcription_language != "auto" else "unknown")
+    detected_language = _normalize_detected_language(
+        getattr(info, "language", None), transcription_language
     )
     lang_prob_raw = getattr(info, "language_probability", None)
     language_probability = (
@@ -608,6 +793,31 @@ def transcribe_audio_path(
         "duration_seconds": duration_seconds,
         "engine": "faster-whisper",
     }
+
+
+def transcribe_audio_path(
+    audio_path: str,
+    transcription_language: str = "auto",
+) -> dict[str, Any]:
+    """Transcribe validated audio using Groq Whisper (when configured) or local faster-whisper."""
+    provider = os.getenv("TRANSCRIPTION_PROVIDER", "auto").strip().lower()
+    has_groq_key = bool(os.getenv("GROQ_API_KEY", "").strip())
+
+    if provider == "groq":
+        return _transcribe_with_groq_sync(
+            audio_path, transcription_language=transcription_language
+        )
+    if provider == "local":
+        return _transcribe_with_local_whisper_sync(
+            audio_path, transcription_language=transcription_language
+        )
+    if has_groq_key:
+        return _transcribe_with_groq_sync(
+            audio_path, transcription_language=transcription_language
+        )
+    return _transcribe_with_local_whisper_sync(
+        audio_path, transcription_language=transcription_language
+    )
 
 
 def _process_audio_bytes_sync(

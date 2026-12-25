@@ -130,6 +130,7 @@ def test_extract_text_validation_limits_and_mocked_ocr():
     # Valid PNG with mocked Tesseract output and installed language check
     png_bytes = _make_png_bytes()
     with (
+        patch.dict(os.environ, {"OCR_SPACE_API_KEY": "", "OCR_PROVIDER": "auto"}),
         patch("ocr.pytesseract.get_languages", return_value=["eng"]),
         patch(
             "ocr.pytesseract.image_to_string",
@@ -690,7 +691,10 @@ def test_text_and_audio_same_transcript_identical_score_and_whisper_config():
         tmp_wav_path = tmp_wav.name
 
     try:
-        with patch("audio_analyzer._get_whisper_model", return_value=_FakeWhisperModel()):
+        with (
+            patch.dict(os.environ, {"GROQ_API_KEY": "", "TRANSCRIPTION_PROVIDER": "auto"}),
+            patch("audio_analyzer._get_whisper_model", return_value=_FakeWhisperModel()),
+        ):
             tx = audio_analyzer.transcribe_audio_path(
                 tmp_wav_path, transcription_language="auto"
             )
@@ -841,3 +845,220 @@ def test_cors_allows_deployed_vercel_frontend_and_blocks_unknown_origins():
     )
     assert blocked_preflight.status_code == 400
     assert "access-control-allow-origin" not in blocked_preflight.headers
+
+    # Unhandled 500 exceptions still carry CORS headers so browsers show server error, not Failed to fetch
+    err_client = TestClient(main.app, raise_server_exceptions=False)
+    with patch("main.analyze_message", side_effect=RuntimeError("boom")):
+        err_res = err_client.post(
+            "/analyze",
+            headers={"Origin": vercel_origin},
+            json={"message": "Share OTP immediately", "language": "en"},
+        )
+    assert err_res.status_code == 500
+    assert err_res.headers.get("access-control-allow-origin") == vercel_origin
+    assert err_res.json()["detail"] == "Internal server error while processing the request."
+
+
+def test_cloud_groq_whisper_transcription_and_error_handling():
+    from types import SimpleNamespace
+
+    valid_wav = _make_wav_bytes(duration_seconds=1.5, sample_rate=16000)
+    captured_requests: list[dict] = []
+
+    def _mock_groq_ok(url, headers=None, files=None, data=None, timeout=None):
+        captured_requests.append(
+            {"url": url, "headers": headers, "files": files, "data": data}
+        )
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {
+                "text": "Urgent: your K.Y.C. has expired, share O.T.P. 482910.",
+                "language": "english",
+                "duration": 2.4,
+            },
+        )
+
+    with (
+        patch.dict(
+            os.environ,
+            {"GROQ_API_KEY": "test-groq-key", "TRANSCRIPTION_PROVIDER": "auto"},
+        ),
+        patch("audio_analyzer.httpx.post", side_effect=_mock_groq_ok),
+    ):
+        res = client.post(
+            "/analyze-audio",
+            files={"file": ("voice.wav", valid_wav, "audio/wav")},
+            data={"language": "en", "transcription_language": "auto"},
+        )
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["transcription_status"] == "completed"
+    assert body["detected_language"] == "en"
+    assert body["duration_seconds"] == 2.4
+    assert body["engine"].startswith("groq-")
+    assert body["analysis"]["risk_score"] >= 60
+    assert body["analysis"]["risk_level"] == "HIGH"
+    assert len(captured_requests) == 1
+    assert captured_requests[0]["headers"]["Authorization"] == "Bearer test-groq-key"
+
+    # Excessively long audio reported by Groq (> 300s) -> 400
+    with (
+        patch.dict(os.environ, {"GROQ_API_KEY": "test-groq-key"}),
+        patch(
+            "audio_analyzer.httpx.post",
+            return_value=SimpleNamespace(
+                status_code=200,
+                json=lambda: {"text": "Long audio", "language": "en", "duration": 350.0},
+            ),
+        ),
+    ):
+        long_res = client.post(
+            "/analyze-audio",
+            files={"file": ("voice.wav", valid_wav, "audio/wav")},
+        )
+    assert long_res.status_code == 400
+
+    # Cloud API auth failure -> 503 without leaking secrets
+    with (
+        patch.dict(os.environ, {"GROQ_API_KEY": "secret-groq-key"}),
+        patch(
+            "audio_analyzer.httpx.post",
+            return_value=SimpleNamespace(status_code=401, json=lambda: {}),
+        ),
+    ):
+        auth_err = client.post(
+            "/analyze-audio",
+            files={"file": ("voice.wav", valid_wav, "audio/wav")},
+        )
+    assert auth_err.status_code == 503
+    assert "secret-groq-key" not in auth_err.json()["detail"]
+
+    # Missing key when TRANSCRIPTION_PROVIDER=groq -> 503
+    with patch.dict(
+        os.environ, {"GROQ_API_KEY": "", "TRANSCRIPTION_PROVIDER": "groq"}
+    ):
+        missing_key = client.post(
+            "/analyze-audio",
+            files={"file": ("voice.wav", valid_wav, "audio/wav")},
+        )
+    assert missing_key.status_code == 503
+
+
+def test_cloud_ocr_space_compression_language_and_tesseract_not_found_error():
+    from types import SimpleNamespace
+    import pytesseract
+
+    # 1. Missing local Tesseract must return 503 (NOT 400 corrupt image!)
+    png_bytes = _make_png_bytes()
+    with (
+        patch.dict(os.environ, {"OCR_SPACE_API_KEY": "", "OCR_PROVIDER": "tesseract"}),
+        patch("ocr.pytesseract.get_languages", return_value=["eng"]),
+        patch(
+            "ocr.pytesseract.image_to_string",
+            side_effect=pytesseract.TesseractNotFoundError(),
+        ),
+    ):
+        missing_tess = client.post(
+            "/extract-text",
+            files={"file": ("shot.png", png_bytes, "image/png")},
+            data={"language": "en"},
+        )
+    assert missing_tess.status_code == 503
+
+    # 2. OCR.space English extraction preserves exact response keys
+    with (
+        patch.dict(
+            os.environ,
+            {"OCR_SPACE_API_KEY": "test-ocr-key", "OCR_PROVIDER": "ocrspace"},
+        ),
+        patch(
+            "ocr.httpx.post",
+            return_value=SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "IsErroredOnProcessing": False,
+                    "ParsedResults": [{"ParsedText": "Share OTP immediately"}],
+                },
+            ),
+        ),
+    ):
+        ok_res = client.post(
+            "/extract-text",
+            files={"file": ("shot.png", png_bytes, "image/png")},
+            data={"language": "en"},
+        )
+    assert ok_res.status_code == 200
+    assert ok_res.json() == {
+        "extracted_text": "Share OTP immediately",
+        "message": "Text extracted successfully",
+        "ocr_language": "eng",
+        "requested_language_supported": True,
+    }
+
+    # 3. Large PNG (> 950 KB, < 10 MB) is automatically compressed under OCR.space 1 MB cap
+    import ocr as ocr_module
+
+    noise = os.urandom(900 * 900 * 3)
+    large_img = Image.frombytes("RGB", (900, 900), noise)
+    large_buf = io.BytesIO()
+    large_img.save(large_buf, format="PNG")
+    large_png_bytes = large_buf.getvalue()
+    assert len(large_png_bytes) > ocr_module._OCR_SPACE_MAX_PAYLOAD_BYTES
+
+    uploaded_sizes: list[int] = []
+
+    def _capture_ocr_upload(url, headers=None, files=None, data=None, timeout=None):
+        uploaded_sizes.append(len(files["file"][1]))
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {
+                "IsErroredOnProcessing": False,
+                "ParsedResults": [{"ParsedText": "Compressed screenshot text"}],
+            },
+        )
+
+    with (
+        patch.dict(os.environ, {"OCR_SPACE_API_KEY": "test-ocr-key", "OCR_PROVIDER": "ocrspace"}),
+        patch("ocr.httpx.post", side_effect=_capture_ocr_upload),
+    ):
+        comp_res = client.post(
+            "/extract-text",
+            files={"file": ("large.png", large_png_bytes, "image/png")},
+            data={"language": "en"},
+        )
+    assert comp_res.status_code == 200
+    assert comp_res.json()["extracted_text"] == "Compressed screenshot text"
+    assert uploaded_sizes[0] <= ocr_module._OCR_SPACE_MAX_PAYLOAD_BYTES
+
+    # 4. Hindi Engine 3 fallback to English Engine 2 when Engine 3 fails cleanly
+    engine_calls: list[str] = []
+
+    def _mock_engine3_fallback(url, headers=None, files=None, data=None, timeout=None):
+        engine_calls.append(data["OCREngine"])
+        if data["OCREngine"] == "3":
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {"IsErroredOnProcessing": True, "ErrorMessage": ["Engine 3 busy"]},
+            )
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {
+                "IsErroredOnProcessing": False,
+                "ParsedResults": [{"ParsedText": "Fallback English OCR"}],
+            },
+        )
+
+    with (
+        patch.dict(os.environ, {"OCR_SPACE_API_KEY": "test-ocr-key", "OCR_PROVIDER": "ocrspace"}),
+        patch("ocr.httpx.post", side_effect=_mock_engine3_fallback),
+    ):
+        hi_fb = client.post(
+            "/extract-text",
+            files={"file": ("shot.png", png_bytes, "image/png")},
+            data={"language": "hi"},
+        )
+    assert hi_fb.status_code == 200
+    assert engine_calls == ["3", "2"]
+    assert hi_fb.json()["requested_language_supported"] is False
+    assert hi_fb.json()["ocr_language"] == "eng"
